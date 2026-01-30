@@ -26,12 +26,15 @@ import org.jitsi.jicofo.jibri.JibriSession.StartException.AllBusy
 import org.jitsi.jicofo.jibri.JibriSession.StartException.NotAvailable
 import org.jitsi.utils.logging2.Logger
 import org.jitsi.xmpp.extensions.jibri.JibriIq
+import org.jitsi.xmpp.extensions.jibri.JibriIq.Action
 import org.jitsi.xmpp.extensions.jibri.JibriIq.RecordingMode
 import org.jitsi.xmpp.extensions.jibri.JibriIq.Status
 import org.jitsi.xmpp.extensions.jibri.RecordingStatus
+import org.jivesoftware.smack.packet.ExtensionElement
 import org.jivesoftware.smack.packet.IQ
 import org.jivesoftware.smack.packet.StanzaError
-import java.util.*
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import org.jitsi.jicofo.util.ErrorResponse.create as error
 
 /**
@@ -54,15 +57,15 @@ class JibriRecorder(
     jibriDetector
 ) {
     /**
-     * The current recording session or <tt>null</tt>.
+     * The list of current recording sessions.
      */
-    private var jibriSession: JibriSession? = null
+    private val jibriSessionsList = CopyOnWriteArrayList<JibriSession>()
 
     fun shutdown() {
-        jibriSession?.let {
+        jibriSessionsList.forEach {
             TaskPools.ioPool.submit { it.stop(null) }
         }
-        jibriSession = null
+        jibriSessionsList.clear()
     }
 
     /**
@@ -75,63 +78,97 @@ class JibriRecorder(
     }
 
     /**
-     * [JibriRecorder] has at most one jibri session.
+     * Returns the [JibriSession] for the given [JibriIq].
      */
-    override fun getJibriSessionForMeetIq(iq: JibriIq): JibriSession? = jibriSession
+    override fun getJibriSessionForMeetIq(iq: JibriIq): JibriSession? {
+        val sessionId = iq.sessionId
+        if (StringUtils.isNotBlank(sessionId)) {
+            return jibriSessionsList.find { it.sessionId == sessionId }
+        }
+        
+        // Compatibility for clients not sending sessionId (legacy)
+        // If it is a STOP request and we have sessions, we assume it means "stop all" or "stop the recording".
+        // We return the first session so BaseJibri proceeds to handleStopRequest.
+        if (iq.action == Action.STOP && jibriSessionsList.isNotEmpty()) {
+            return jibriSessionsList.first()
+        }
+
+        return null
+    }
 
     /**
      * {@inheritDoc}
      */
     override val jibriSessions: List<JibriSession>
-        get() = jibriSession?.let { listOf(it) } ?: emptyList()
+        get() = ArrayList(jibriSessionsList)
+
+    override fun handleStopRequest(iq: JibriIq, session: JibriSession): IQ {
+        if (StringUtils.isBlank(iq.sessionId)) {
+            logger.info("Stopping all Jibri sessions")
+            jibriSessionsList.forEach { it.stop(iq.from) }
+        } else {
+            session.stop(iq.from)
+        }
+        return IQ.createResultIQ(iq)
+    }
 
     /**
      * Handles a request to start a jibri session coming from a client in the conference and returns the response to
      * be sent.
-     *
-     * [BaseJibri] has checked that there is no recording session currently active.
      */
     override fun handleStartRequest(iq: JibriIq): IQ {
         val streamIdIsEmpty = StringUtils.isBlank(iq.streamId)
-
-        return if (streamIdIsEmpty && iq.recordingMode != RecordingMode.FILE) {
-            // Stream ID is mandatory unless we're recording to a file.
-            error(iq, StanzaError.Condition.bad_request, "Stream ID is empty or undefined")
+        
+        if (streamIdIsEmpty && iq.recordingMode != RecordingMode.FILE) {
+             // Stream ID is mandatory unless we're recording to a file.
+             return error(iq, StanzaError.Condition.bad_request, "Stream ID is empty or undefined")
         } else if (!streamIdIsEmpty && iq.recordingMode == RecordingMode.FILE) {
-            // Stream ID should not be provided with requests to record to a file.
-            error(iq, StanzaError.Condition.bad_request, "Stream ID is provided for a FILE recording.")
-        } else {
-            val sessionId = UUID.randomUUID().toString()
-            try {
-                val jibriSession = JibriSession(
-                    this,
-                    conference.roomName,
-                    iq.from,
-                    config.pendingTimeout.seconds,
-                    config.numRetries,
-                    jibriDetector,
-                    false, null, iq.displayName, iq.streamId, iq.youtubeBroadcastId, sessionId, iq.appData,
-                    logger
-                )
-                this.jibriSession = jibriSession
-                jibriSession.start()
-                logger.info("Started Jibri session")
-                JibriIq.createResult(iq, sessionId)
-            } catch (exc: StartException) {
-                jibriSession = null
-                when (exc) {
-                    is AllBusy -> {
-                        logger.info("Failed to start a Jibri session, all Jibris were busy")
-                        error(iq, StanzaError.Condition.resource_constraint, "all Jibris are busy")
-                    }
-                    is NotAvailable -> {
-                        logger.info("Failed to start a Jibri session, no Jibris available")
-                        error(iq, StanzaError.Condition.service_unavailable, "no Jibris available")
-                    }
-                    else -> {
-                        logger.warn("Failed to start a Jibri session: ${exc.message}", exc)
-                        error(iq, StanzaError.Condition.internal_server_error, exc.message)
-                    }
+             // Stream ID should not be provided with requests to record to a file.
+             return error(iq, StanzaError.Condition.bad_request, "Stream ID is provided for a FILE recording.")
+        }
+
+        val newMode = if (streamIdIsEmpty) RecordingMode.FILE else RecordingMode.STREAM
+
+        // Check limits
+        val currentRecordings = jibriSessionsList.count { it.getJibriType() == JibriSession.Type.RECORDING }
+        val currentStreams = jibriSessionsList.count { it.getJibriType() == JibriSession.Type.LIVE_STREAMING }
+
+        if (newMode == RecordingMode.FILE && currentRecordings >= 1) {
+             return error(iq, StanzaError.Condition.resource_constraint, "Maximum number of recordings reached")
+        }
+        if (newMode == RecordingMode.STREAM && currentStreams >= 3) {
+             return error(iq, StanzaError.Condition.resource_constraint, "Maximum number of live streams reached")
+        }
+
+        val sessionId = UUID.randomUUID().toString()
+        try {
+            val jibriSession = JibriSession(
+                this,
+                conference.roomName,
+                iq.from,
+                config.pendingTimeout.seconds,
+                config.numRetries,
+                jibriDetector,
+                false, null, iq.displayName, iq.streamId, iq.youtubeBroadcastId, sessionId, iq.appData,
+                logger
+            )
+            jibriSessionsList.add(jibriSession)
+            jibriSession.start()
+            logger.info("Started Jibri session")
+            return JibriIq.createResult(iq, sessionId)
+        } catch (exc: StartException) {
+            when (exc) {
+                is AllBusy -> {
+                    logger.info("Failed to start a Jibri session, all Jibris were busy")
+                    return error(iq, StanzaError.Condition.resource_constraint, "all Jibris are busy")
+                }
+                is NotAvailable -> {
+                    logger.info("Failed to start a Jibri session, no Jibris available")
+                    return error(iq, StanzaError.Condition.service_unavailable, "no Jibris available")
+                }
+                else -> {
+                    logger.warn("Failed to start a Jibri session: ${exc.message}", exc)
+                    return error(iq, StanzaError.Condition.internal_server_error, exc.message)
                 }
             }
         }
@@ -140,54 +177,61 @@ class JibriRecorder(
     /**
      * {@inheritDoc}
      */
+    @Synchronized
     override fun onSessionStateChanged(
         jibriSession: JibriSession,
         newStatus: Status,
         failureReason: JibriIq.FailureReason?
     ) {
-        if (this.jibriSession !== jibriSession) {
+        if (!jibriSessionsList.contains(jibriSession)) {
             logger.error("onSessionStateChanged for unknown session: $jibriSession")
             return
         }
-        publishJibriRecordingStatus(newStatus, failureReason)
+
+        publishJibriRecordingStatus(jibriSession, newStatus, failureReason)
+
         if (newStatus == Status.OFF) {
-            this.jibriSession = null
+            jibriSessionsList.remove(jibriSession)
         }
     }
 
     /**
      * Sends the new jibri status as presence in the conference MUC.
      */
-    private fun publishJibriRecordingStatus(newStatus: Status, failureReason: JibriIq.FailureReason?) {
-        logger.info("Got jibri status $newStatus and failure $failureReason")
-        val jibriSession = jibriSession
-        if (jibriSession == null) {
-            // It's possible back-to-back 'stop' requests could be received, and while processing the result of the
-            // first we set jibriSession // to null, so in the processing of the second one it will already be null.
-            logger.info("Jibri session was already cleaned up, not sending new status")
-            return
-        }
+    private fun publishJibriRecordingStatus(
+        changedSession: JibriSession,
+        changedStatus: Status,
+        changedFailureReason: JibriIq.FailureReason?
+    ) {
+        logger.info("Got jibri status $changedStatus and failure $changedFailureReason for session ${changedSession.sessionId}")
+        
+        val extensions = ArrayList<ExtensionElement>()
 
-        val recordingStatus = RecordingStatus().apply {
-            status = newStatus
-            this.failureReason = failureReason
-            sessionId = jibriSession.sessionId
-            when (newStatus) {
-                Status.ON -> initiator = jibriSession.initiator
-                Status.OFF -> initiator = jibriSession.terminator
-                else -> Unit
-            }
-
-            jibriSession.recordingMode.let {
-                if (it != RecordingMode.UNDEFINED) {
-                    recordingMode = it
+        for (session in jibriSessionsList) {
+            val status = if (session === changedSession) changedStatus else session.status
+            // Use failure reason only if it's the changed session, otherwise assume null (healthy/running)
+            // Unless the session is stored in the list with a failure reason? No.
+            val failureReason = if (session === changedSession) changedFailureReason else null 
+            
+            val recordingStatus = RecordingStatus().apply {
+                this.status = status
+                this.failureReason = failureReason
+                sessionId = session.sessionId
+                when (status) {
+                    Status.ON -> initiator = session.initiator
+                    Status.OFF -> initiator = session.terminator
+                    else -> Unit
+                }
+                session.recordingMode.let {
+                    if (it != RecordingMode.UNDEFINED) {
+                        recordingMode = it
+                    }
                 }
             }
+            extensions.add(recordingStatus)
         }
-        logger.info(
-            "Publishing new jibri-recording-status: ${recordingStatus.toXML()} in: ${conference.roomName}"
-        )
-
-        conference.setPresenceExtension(recordingStatus)
+        
+        logger.info("Publishing new jibri-recording-status list of size ${extensions.size} in: ${conference.roomName}")
+        conference.setPresenceExtensions(extensions)
     }
 }

@@ -180,4 +180,6 @@ public interface JitsiMeetConference extends XmppProvider.Listener
             throws Exception;
 
     void setPresenceExtension(@NotNull ExtensionElement extension);
+
+    void setPresenceExtensions(@NotNull Collection<ExtensionElement> extensions);
 }

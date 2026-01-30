@@ -671,6 +671,25 @@ public class JitsiMeetConferenceImpl
         }
     }
 
+    @Override
+    public void setPresenceExtensions(@NotNull Collection<ExtensionElement> extensions)
+    {
+        for (ExtensionElement extension : extensions)
+        {
+            presenceExtensions.put(extension.getQName(), extension);
+        }
+
+        ChatRoom chatRoom = this.chatRoom;
+        if (chatRoom != null)
+        {
+            chatRoom.setPresenceExtensions(extensions);
+        }
+        for (final ChatRoom visitorChatRoom: visitorChatRooms.values())
+        {
+            visitorChatRoom.setPresenceExtensions(extensions);
+        }
+    }
+
     private ConferenceProperties createConferenceProperties()
     {
         ConferenceProperties conferenceProperties = new ConferenceProperties();

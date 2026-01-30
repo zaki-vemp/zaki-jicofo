@@ -169,15 +169,17 @@ abstract class BaseJibri internal constructor(
                     logger.warn("Rejecting STOP request for an unknown session.: ${iq.toXML()}")
                     error(iq, StanzaError.Condition.item_not_found, "Unknown session")
                 }
-                else -> {
-                    session.stop(iq.from)
-                    IQ.createResultIQ(iq)
-                }
+                else -> handleStopRequest(iq, session)
             }
             Action.UNDEFINED, null -> {
                 return error(iq, StanzaError.Condition.bad_request, "undefined action ${iq.toXML()}")
             }
         }
+    }
+
+    protected open fun handleStopRequest(iq: JibriIq, session: JibriSession): IQ {
+        session.stop(iq.from)
+        return IQ.createResultIQ(iq)
     }
 
     private fun verifyModeratorRole(iq: JibriIq): StanzaError? {
