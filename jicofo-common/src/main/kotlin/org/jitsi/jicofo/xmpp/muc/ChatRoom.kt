@@ -132,6 +132,11 @@ interface ChatRoom {
      */
     fun setPresenceExtension(extension: ExtensionElement)
 
+    /**
+     * Add [extensions] to presence and remove any previous extensions with the same QName as any of the [extensions].
+     */
+    fun setPresenceExtensions(extensions: Collection<ExtensionElement>)
+
     /** Add a [ChatRoomListener] to the list of listeners to be notified of events from this [ChatRoom]. */
     fun addListener(listener: ChatRoomListener)
 

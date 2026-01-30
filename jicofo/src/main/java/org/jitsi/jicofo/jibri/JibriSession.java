@@ -232,6 +232,11 @@ public class JibriSession
         stateListener.onSessionStateChanged(this, newStatus, failureReason);
     }
 
+    public JibriIq.Status getStatus()
+    {
+        return jibriStatus;
+    }
+
     /**
      * @return The {@link JibriSession.Type} of this session.
      */

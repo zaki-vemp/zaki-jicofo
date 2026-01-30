@@ -479,6 +479,25 @@ class ChatRoomImpl(
         presenceToSend?.let { xmppProvider.xmppConnection.tryToSendStanza(it) }
     }
 
+    override fun setPresenceExtensions(extensions: Collection<ExtensionElement>) {
+        val presenceToSend = synchronized(this) {
+            val presence = lastPresenceSent ?: run {
+                logger.error("No presence packet obtained yet")
+                return
+            }
+
+            extensions.map { it.qName }.distinct().forEach { qName ->
+                presence.getExtensions(qName).toList().forEach { existingExtension ->
+                    presence.removeExtension(existingExtension)
+                }
+            }
+            extensions.forEach { presence.addExtension(it) }
+
+            presence.build()
+        }
+        presenceToSend?.let { xmppProvider.xmppConnection.tryToSendStanza(it) }
+    }
+
     override fun addPresenceExtensionIfMissing(extension: ExtensionElement) {
         val presenceToSend = synchronized(this) {
             val presence = lastPresenceSent ?: run {
